@@ -47,6 +47,12 @@ MCP_SERVER_PORT=8000
 
 Set your Jobber app's redirect URI to `{MCP_SERVER_URL}/jobber/callback`.
 
+#### Shared authentication
+
+With `JOBBER_SHARED_AUTH=true`, the first person to connect signs in to Jobber and every later connection reuses that one Jobber session without a Jobber login prompt. Jobber rotates refresh tokens on every refresh, so the server keeps exactly one copy of the shared tokens (the `shared_jobber_tokens` row in `jobber_mcp.db`) and serialises all refreshes through it.
+
+If Jobber rejects a refresh (the app was disconnected in Jobber, the client secret changed, or the stored refresh token was spent elsewhere), the server clears that row and tool calls return a "please reconnect" error. The next person to connect the connector is sent through Jobber's login page again, which restores the shared session for everyone.
+
 ### Running
 
 ```bash

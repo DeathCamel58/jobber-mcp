@@ -18,6 +18,7 @@ from mcp.server.auth.provider import (
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 
+from jobber_mcp.jobber_auth import JobberTokenManager
 from jobber_mcp.token_store import TokenStore
 
 logger = logging.getLogger(__name__)
@@ -29,13 +30,19 @@ JOBBER_TOKEN_URL = "https://api.getjobber.com/api/oauth/token"
 class JobberOAuthProvider:
     """MCP OAuth provider that proxies authentication to Jobber."""
 
-    def __init__(self, token_store: TokenStore, http_client: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        token_store: TokenStore,
+        http_client: httpx.AsyncClient,
+        jobber_tokens: JobberTokenManager,
+    ) -> None:
         self.token_store = token_store
         self.http_client = http_client
+        self.jobber_tokens = jobber_tokens
         self.jobber_client_id = os.environ["JOBBER_CLIENT_ID"]
         self.jobber_client_secret = os.environ["JOBBER_CLIENT_SECRET"]
         self.server_url = os.environ.get("MCP_SERVER_URL", "http://localhost:8000")
-        self.shared_auth = os.environ.get("JOBBER_SHARED_AUTH", "").lower() in ("1", "true", "yes")
+        self.shared_auth = jobber_tokens.shared_auth
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         data = await self.token_store.get_client(client_id)
@@ -65,11 +72,14 @@ class JobberOAuthProvider:
             resource=str(params.resource) if params.resource else None,
         )
 
-        # In shared mode, if we already have shared Jobber tokens, skip Jobber OAuth
+        # In shared mode, skip Jobber OAuth if the shared Jobber session is still usable.
+        # get_valid_access_token refreshes a stale token and clears the row if the
+        # refresh fails, so a dead shared session falls through to Jobber's login page.
         if self.shared_auth:
-            shared = await self.token_store.get_shared_jobber_tokens()
-            if shared:
-                return await self._issue_mcp_code_from_shared(state_key, shared)
+            usable = await self.jobber_tokens.get_valid_access_token(None) is not None
+            logger.info("Shared auth mode: shared tokens %s", "usable" if usable else "absent, redirecting to Jobber")
+            if usable:
+                return await self._issue_mcp_code_from_shared(state_key)
 
         # Redirect user to Jobber's OAuth authorization page
         jobber_params = {
@@ -80,8 +90,8 @@ class JobberOAuthProvider:
         }
         return f"{JOBBER_AUTHORIZE_URL}?{urlencode(jobber_params)}"
 
-    async def _issue_mcp_code_from_shared(self, state_key: str, shared: dict) -> str:
-        """Issue an MCP auth code using shared Jobber tokens (no Jobber redirect)."""
+    async def _issue_mcp_code_from_shared(self, state_key: str) -> str:
+        """Issue an MCP auth code backed by the shared Jobber session (no Jobber redirect)."""
         pending = await self.token_store.get_pending_auth(state_key)
         assert pending is not None
 
@@ -97,14 +107,6 @@ class JobberOAuthProvider:
             redirect_uri=pending["redirect_uri"],
             redirect_uri_provided_explicitly=pending["redirect_uri_provided_explicitly"],
             resource=pending["resource"],
-        )
-
-        # Store Jobber tokens under the auth code key (will be re-keyed during exchange)
-        await self.token_store.save_jobber_tokens(
-            mcp_access_token=f"authcode:{mcp_code}",
-            jobber_access_token=shared["jobber_access_token"],
-            jobber_refresh_token=shared["jobber_refresh_token"],
-            expires_at=shared["expires_at"],
         )
 
         await self.token_store.delete_pending_auth(state_key)
@@ -145,15 +147,6 @@ class JobberOAuthProvider:
 
         jobber_tokens = token_resp.json()
 
-        # In shared mode, save as shared tokens for all future users
-        if self.shared_auth:
-            await self.token_store.save_shared_jobber_tokens(
-                jobber_access_token=jobber_tokens["access_token"],
-                jobber_refresh_token=jobber_tokens.get("refresh_token"),
-                expires_at=int(time.time()) + jobber_tokens.get("expires_in", 3600),
-            )
-            logger.info("Shared Jobber tokens saved")
-
         # Generate an MCP authorization code
         mcp_code = TokenStore.generate_token()
         expires_at = time.time() + 300
@@ -169,13 +162,20 @@ class JobberOAuthProvider:
             resource=pending["resource"],
         )
 
-        # Store the Jobber tokens, keyed by the MCP auth code temporarily.
-        await self.token_store.save_jobber_tokens(
-            mcp_access_token=f"authcode:{mcp_code}",
-            jobber_access_token=jobber_tokens["access_token"],
-            jobber_refresh_token=jobber_tokens.get("refresh_token"),
-            expires_at=int(time.time()) + jobber_tokens.get("expires_in", 3600),
-        )
+        if self.shared_auth:
+            # One row for everyone; sessions never hold their own copy.
+            await self.jobber_tokens.save_from_token_response(
+                None, jobber_tokens, previous_refresh=None
+            )
+            logger.info("Shared Jobber tokens saved")
+        else:
+            # Store the Jobber tokens, keyed by the MCP auth code temporarily.
+            await self.token_store.save_jobber_tokens(
+                mcp_access_token=f"authcode:{mcp_code}",
+                jobber_access_token=jobber_tokens["access_token"],
+                jobber_refresh_token=jobber_tokens.get("refresh_token"),
+                expires_at=int(time.time()) + jobber_tokens.get("expires_in", 3600),
+            )
 
         await self.token_store.delete_pending_auth(state_key)
 
@@ -210,12 +210,17 @@ class JobberOAuthProvider:
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        # Retrieve Jobber tokens stored under the auth code key
-        jobber_data = await self.token_store.get_jobber_tokens(
-            f"authcode:{authorization_code.code}"
-        )
-        if not jobber_data:
-            raise TokenError(error="invalid_grant", error_description="No Jobber tokens found")
+        jobber_data = None
+        if self.shared_auth:
+            if await self.jobber_tokens.get_tokens(None) is None:
+                raise TokenError(error="invalid_grant", error_description="No Jobber tokens found")
+        else:
+            # Retrieve Jobber tokens stored under the auth code key
+            jobber_data = await self.token_store.get_jobber_tokens(
+                f"authcode:{authorization_code.code}"
+            )
+            if not jobber_data:
+                raise TokenError(error="invalid_grant", error_description="No Jobber tokens found")
 
         # Generate MCP tokens
         mcp_access = TokenStore.generate_token()
@@ -239,14 +244,15 @@ class JobberOAuthProvider:
             scopes=scopes,
         )
 
-        # Re-key Jobber tokens from auth code to MCP access token
-        await self.token_store.save_jobber_tokens(
-            mcp_access_token=mcp_access,
-            jobber_access_token=jobber_data["jobber_access_token"],
-            jobber_refresh_token=jobber_data["jobber_refresh_token"],
-            expires_at=jobber_data["expires_at"],
-        )
-        await self.token_store.delete_jobber_tokens(f"authcode:{authorization_code.code}")
+        if jobber_data is not None:
+            # Re-key Jobber tokens from auth code to MCP access token
+            await self.token_store.save_jobber_tokens(
+                mcp_access_token=mcp_access,
+                jobber_access_token=jobber_data["jobber_access_token"],
+                jobber_refresh_token=jobber_data["jobber_refresh_token"],
+                expires_at=jobber_data["expires_at"],
+            )
+            await self.token_store.delete_jobber_tokens(f"authcode:{authorization_code.code}")
 
         # Clean up used authorization code
         await self.token_store.delete_authorization_code(authorization_code.code)
@@ -280,58 +286,27 @@ class JobberOAuthProvider:
         refresh_token: RefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
-        # Find the Jobber refresh token to use
+        # Locate the MCP access token this refresh token was issued alongside, so the
+        # per-user Jobber row can be moved to the new MCP access token.
         old_access_rows = await self.token_store.db.execute_fetchall(
             "SELECT token FROM access_tokens WHERE client_id = ? ORDER BY expires_at DESC LIMIT 1",
             (client.client_id,),
         )
+        old_mcp_access = old_access_rows[0][0] if old_access_rows else None
 
-        jobber_refresh = None
-        old_mcp_access = None
-
-        if old_access_rows:
-            old_mcp_access = old_access_rows[0][0]
-            jobber_data = await self.token_store.get_jobber_tokens(old_mcp_access)
-            if jobber_data:
-                jobber_refresh = jobber_data.get("jobber_refresh_token")
-
-        # In shared mode, fall back to shared tokens for refresh
-        if not jobber_refresh and self.shared_auth:
-            shared = await self.token_store.get_shared_jobber_tokens()
-            if shared:
-                jobber_refresh = shared.get("jobber_refresh_token")
-
-        if not jobber_refresh:
+        # Make sure the Jobber session behind this grant is still alive. In shared
+        # mode this is the shared row; otherwise the row keyed by the old MCP token.
+        # A failed refresh clears the row and we reject the grant so the client
+        # re-runs authorization (which now redirects to Jobber).
+        jobber_access = await self.jobber_tokens.get_valid_access_token(old_mcp_access)
+        if not jobber_access:
             raise TokenError(
-                error="invalid_grant", error_description="No Jobber refresh token available"
+                error="invalid_grant",
+                error_description="Jobber session expired; please re-authorize",
             )
-
-        # Refresh Jobber tokens upstream
-        token_resp = await self.http_client.post(
-            JOBBER_TOKEN_URL,
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": jobber_refresh,
-                "client_id": self.jobber_client_id,
-                "client_secret": self.jobber_client_secret,
-            },
-        )
-        if token_resp.status_code != 200:
-            logger.error("Jobber token refresh failed: %s", token_resp.text)
-            raise TokenError(
-                error="invalid_grant", error_description="Jobber token refresh failed"
-            )
-
-        new_jobber = token_resp.json()
+        jobber_data = await self.jobber_tokens.get_tokens(old_mcp_access)
+        assert jobber_data is not None
         now = int(time.time())
-
-        # In shared mode, update shared tokens too
-        if self.shared_auth:
-            await self.token_store.save_shared_jobber_tokens(
-                jobber_access_token=new_jobber["access_token"],
-                jobber_refresh_token=new_jobber.get("refresh_token"),
-                expires_at=now + new_jobber.get("expires_in", 3600),
-            )
 
         # Generate new MCP tokens
         new_mcp_access = TokenStore.generate_token()
@@ -353,13 +328,14 @@ class JobberOAuthProvider:
             scopes=effective_scopes,
         )
 
-        # Store new Jobber tokens for this user
-        await self.token_store.save_jobber_tokens(
-            mcp_access_token=new_mcp_access,
-            jobber_access_token=new_jobber["access_token"],
-            jobber_refresh_token=new_jobber.get("refresh_token"),
-            expires_at=now + new_jobber.get("expires_in", 3600),
-        )
+        if not self.shared_auth:
+            # Move the per-user Jobber row to the new MCP access token
+            await self.token_store.save_jobber_tokens(
+                mcp_access_token=new_mcp_access,
+                jobber_access_token=jobber_data["jobber_access_token"],
+                jobber_refresh_token=jobber_data["jobber_refresh_token"],
+                expires_at=jobber_data["expires_at"],
+            )
 
         # Clean up old tokens
         if old_mcp_access:
@@ -395,6 +371,8 @@ class JobberOAuthProvider:
         self, token: AccessToken | RefreshToken
     ) -> None:
         if isinstance(token, AccessToken):
+            # Per-user Jobber rows are keyed by MCP access token; the shared row
+            # outlives any single session, so it is never revoked here.
             await self.token_store.delete_jobber_tokens(token.token)
             await self.token_store.delete_access_token(token.token)
         elif isinstance(token, RefreshToken):

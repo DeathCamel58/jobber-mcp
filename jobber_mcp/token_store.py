@@ -354,6 +354,10 @@ class TokenStore:
             "expires_at": row[3],
         }
 
+    async def delete_shared_jobber_tokens(self) -> None:
+        await self.db.execute("DELETE FROM shared_jobber_tokens WHERE id = 1")
+        await self.db.commit()
+
     # --- Helpers ---
 
     @staticmethod

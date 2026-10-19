@@ -14,6 +14,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
+from jobber_mcp.jobber_auth import JobberTokenManager
 from jobber_mcp.jobber_client import JobberClient
 from jobber_mcp.oauth_provider import JobberOAuthProvider
 from jobber_mcp.token_store import TokenStore
@@ -29,8 +30,9 @@ def create_server() -> FastMCP:
 
     token_store = TokenStore()
     http_client = httpx.AsyncClient()
-    oauth_provider = JobberOAuthProvider(token_store, http_client)
-    jobber = JobberClient(token_store, http_client)
+    jobber_tokens = JobberTokenManager(token_store, http_client)
+    oauth_provider = JobberOAuthProvider(token_store, http_client, jobber_tokens)
+    jobber = JobberClient(jobber_tokens, http_client)
 
     auth_settings = AuthSettings(
         issuer_url=server_url,
