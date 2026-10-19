@@ -1,6 +1,7 @@
 """GraphQL client for the Jobber API."""
 
 import logging
+import os
 
 import httpx
 
@@ -9,7 +10,10 @@ from jobber_mcp.jobber_auth import JobberTokenManager
 logger = logging.getLogger(__name__)
 
 JOBBER_GRAPHQL_URL = "https://api.getjobber.com/api/graphql"
-JOBBER_GRAPHQL_VERSION = "2025-01-20"
+# Jobber's GraphQL API is date-versioned; versions are retired about 18 months after
+# release. Override with JOBBER_GRAPHQL_VERSION when bumping. Changelog:
+# https://developer.getjobber.com/docs/changelog/
+JOBBER_GRAPHQL_VERSION = os.environ.get("JOBBER_GRAPHQL_VERSION", "2026-09-26")
 
 REAUTH_MESSAGE = (
     "Jobber session is no longer valid and could not be refreshed. "

@@ -39,7 +39,10 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                 id
                 name
                 phone
-                billingAddress {
+                companyDetails {
+                    name
+                    phone
+                    websiteUrl
                     street1
                     street2
                     city
@@ -137,9 +140,10 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                     postalCode
                     country
                 }
-                properties {
+                clientProperties {
                     nodes {
                         id
+                        name
                         address {
                             street1
                             street2
@@ -309,31 +313,38 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     @mcp.tool()
     async def create_job(
-        client_id: str,
+        property_id: str,
         title: str,
         instructions: str | None = None,
-        start_at: str | None = None,
-        end_at: str | None = None,
+        start_date: str | None = None,
         line_items: list[dict] | None = None,
+        invoicing_type: str = "FIXED_PRICE",
+        invoicing_schedule: str = "ON_COMPLETION",
     ) -> dict:
         """Create a new job in Jobber.
 
+        Jobs are created against a property (which determines the client). Use
+        get_client to find a client's property IDs.
+
         Args:
-            client_id: The client ID this job is for.
+            property_id: The property ID the job is for.
             title: Job title.
             instructions: Optional job instructions/notes.
-            start_at: Optional start datetime (ISO 8601).
-            end_at: Optional end datetime (ISO 8601).
-            line_items: Optional list of line items, each with 'name', 'quantity', 'unitPrice'.
+            start_date: Optional start date (YYYY-MM-DD).
+            line_items: Optional list of line items, each with 'name', 'quantity', 'unitPrice'
+                and optionally 'description'.
+            invoicing_type: FIXED_PRICE (default) or VISIT_BASED.
+            invoicing_schedule: ON_COMPLETION (default), PERIODIC, PER_VISIT or NEVER.
         """
         query = """
-        mutation CreateJob($input: JobCreateInput!) {
+        mutation CreateJob($input: JobCreateAttributes!) {
             jobCreate(input: $input) {
                 job {
                     id
                     jobNumber
                     title
                     jobStatus
+                    total
                 }
                 userErrors {
                     message
@@ -343,17 +354,21 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         }
         """
         job_input: dict = {
-            "clientId": client_id,
+            "propertyId": property_id,
             "title": title,
+            "invoicing": {
+                "invoicingType": invoicing_type,
+                "invoicingSchedule": invoicing_schedule,
+            },
         }
         if instructions:
             job_input["instructions"] = instructions
-        if start_at:
-            job_input["startAt"] = start_at
-        if end_at:
-            job_input["endAt"] = end_at
+        if start_date:
+            job_input["timeframe"] = {"startAt": start_date}
         if line_items:
-            job_input["lineItems"] = line_items
+            job_input["lineItems"] = [
+                {"quantity": 1, "saveToProductsAndServices": False, **li} for li in line_items
+            ]
 
         return await jobber.execute_query(
             query, {"input": job_input}, _get_mcp_token()
@@ -380,8 +395,11 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                     invoiceNumber
                     subject
                     invoiceStatus
-                    total
-                    amountDue
+                    amounts {
+                        total
+                        paymentsTotal
+                        invoiceBalance
+                    }
                     issuedDate
                     dueDate
                     client {
@@ -417,8 +435,15 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                 invoiceNumber
                 subject
                 invoiceStatus
-                total
-                amountDue
+                amounts {
+                    subtotal
+                    discountAmount
+                    taxAmount
+                    total
+                    depositAmount
+                    paymentsTotal
+                    invoiceBalance
+                }
                 issuedDate
                 dueDate
                 message
@@ -448,6 +473,8 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         subject: str | None = None,
         message: str | None = None,
         line_items: list[dict] | None = None,
+        due_date: str | None = None,
+        tax_calculation_method: str = "EXCLUSIVE",
     ) -> dict:
         """Create a new invoice in Jobber.
 
@@ -455,7 +482,10 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             client_id: The client ID to invoice.
             subject: Optional invoice subject.
             message: Optional invoice message.
-            line_items: Optional list of line items, each with 'name', 'quantity', 'unitPrice'.
+            line_items: Optional list of line items, each with 'name', 'quantity', 'unitPrice'
+                and optionally 'description'.
+            due_date: Optional due date (ISO 8601). Defaults to the account's payment terms.
+            tax_calculation_method: EXCLUSIVE (default, tax added on top) or INCLUSIVE.
         """
         query = """
         mutation CreateInvoice($input: InvoiceCreateInput!) {
@@ -465,7 +495,10 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                     invoiceNumber
                     subject
                     invoiceStatus
-                    total
+                    amounts {
+                        total
+                        invoiceBalance
+                    }
                 }
                 userErrors {
                     message
@@ -474,13 +507,17 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             }
         }
         """
-        invoice_input: dict = {"clientId": client_id}
+        invoice_input: dict = {
+            "clientId": client_id,
+            "origin": "INTEGRATIONS",
+            "dueDetails": {"dueDate": due_date} if due_date else {},
+            "tax": {"taxCalculationMethod": tax_calculation_method},
+            "lineItems": line_items or [],
+        }
         if subject:
             invoice_input["subject"] = subject
         if message:
             invoice_input["message"] = message
-        if line_items:
-            invoice_input["lineItems"] = line_items
 
         return await jobber.execute_query(
             query, {"input": invoice_input}, _get_mcp_token()
@@ -507,7 +544,9 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                     quoteNumber
                     title
                     quoteStatus
-                    total
+                    amounts {
+                        total
+                    }
                     createdAt
                     client {
                         id
@@ -542,7 +581,13 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                 quoteNumber
                 title
                 quoteStatus
-                total
+                amounts {
+                    subtotal
+                    discountAmount
+                    taxAmount
+                    total
+                    depositAmount
+                }
                 message
                 createdAt
                 client {
@@ -568,6 +613,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
     @mcp.tool()
     async def create_quote(
         client_id: str,
+        property_id: str,
         title: str,
         message: str | None = None,
         line_items: list[dict] | None = None,
@@ -576,19 +622,23 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
         Args:
             client_id: The client ID for the quote.
+            property_id: The client's property ID the quote is for (see get_client).
             title: Quote title.
             message: Optional quote message.
-            line_items: Optional list of line items, each with 'name', 'quantity', 'unitPrice'.
+            line_items: Optional list of line items, each with 'name', 'quantity', 'unitPrice'
+                and optionally 'description'.
         """
         query = """
-        mutation CreateQuote($input: QuoteCreateInput!) {
-            quoteCreate(input: $input) {
+        mutation CreateQuote($attributes: QuoteCreateAttributes!) {
+            quoteCreate(attributes: $attributes) {
                 quote {
                     id
                     quoteNumber
                     title
                     quoteStatus
-                    total
+                    amounts {
+                        total
+                    }
                 }
                 userErrors {
                     message
@@ -599,15 +649,17 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         """
         quote_input: dict = {
             "clientId": client_id,
+            "propertyId": property_id,
             "title": title,
+            "lineItems": [
+                {"saveToProductsAndServices": False, **li} for li in (line_items or [])
+            ],
         }
         if message:
             quote_input["message"] = message
-        if line_items:
-            quote_input["lineItems"] = line_items
 
         return await jobber.execute_query(
-            query, {"input": quote_input}, _get_mcp_token()
+            query, {"attributes": quote_input}, _get_mcp_token()
         )
 
     # --- Requests ---
@@ -671,7 +723,11 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
                 id
                 title
                 requestStatus
-                instructions
+                source
+                contactName
+                companyName
+                email
+                phone
                 createdAt
                 client {
                     id
