@@ -37,6 +37,19 @@ JOBBER_TOKEN_URL = "https://api.getjobber.com/api/oauth/token"
 MCP_ACCESS_TOKEN_TTL = 3600
 
 
+def refresh_token_ttl_seconds() -> int | None:
+    """Maximum age of an MCP connection before the person must sign in to Jobber again.
+
+    MCP_REFRESH_TOKEN_DAYS, default 30; 0 means connections never expire. The age is
+    measured from the original sign-in: refreshing does not extend it.
+    """
+    try:
+        days = int(os.environ.get("MCP_REFRESH_TOKEN_DAYS", "30"))
+    except ValueError:
+        days = 30
+    return days * 86400 if days > 0 else None
+
+
 class ConnectionNotAllowedError(Exception):
     """The Jobber account that signed in is not the one this server is restricted to."""
 
@@ -279,10 +292,12 @@ class JobberOAuthProvider:
             resource=resource,
             grant_id=grant_id,
         )
+        ttl = refresh_token_ttl_seconds()
         await self.token_store.save_refresh_token(
             token=mcp_refresh,
             client_id=client.client_id,
             scopes=scopes,
+            expires_at=now + ttl if ttl else None,
             grant_id=grant_id,
         )
 
@@ -324,6 +339,11 @@ class JobberOAuthProvider:
         if data is None:
             return None
         if data["client_id"] != client.client_id:
+            return None
+        if data["expires_at"] and data["expires_at"] < time.time():
+            # Past its maximum age: end the whole connection, Jobber tokens included.
+            logger.info("MCP refresh token expired; ending connection")
+            await self._end_connection(data["token"], data["grant_id"])
             return None
         return RefreshToken(
             token=data["token"],
@@ -386,10 +406,18 @@ class JobberOAuthProvider:
             resource=None,
             grant_id=grant_id,
         )
+        # The new refresh token keeps the connection's original expiry (a maximum age,
+        # not an inactivity timeout), capped at the currently configured lifetime.
+        now = int(time.time())
+        ttl = refresh_token_ttl_seconds()
+        expires_at = refresh_token.expires_at
+        if ttl:
+            expires_at = min(expires_at, now + ttl) if expires_at else now + ttl
         await self.token_store.save_refresh_token(
             token=new_mcp_refresh,
             client_id=client.client_id,
             scopes=effective_scopes,
+            expires_at=expires_at,
             grant_id=grant_id,
         )
 
@@ -430,7 +458,12 @@ class JobberOAuthProvider:
             stored = await self.token_store.get_refresh_token(token.token)
             await self.token_store.delete_refresh_token(token.token)
 
-        grant_id = stored["grant_id"] if stored else None
+        await self._end_connection(None, stored["grant_id"] if stored else None)
+
+    async def _end_connection(self, refresh_token: str | None, grant_id: str | None) -> None:
+        """Drop a connection: its MCP tokens and, per-user, its Jobber tokens."""
+        if refresh_token is not None:
+            await self.token_store.delete_refresh_token(refresh_token)
         if grant_id is not None:
             await self.token_store.delete_mcp_tokens_for_grant(grant_id)
             if not self.shared_auth:

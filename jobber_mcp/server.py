@@ -30,7 +30,8 @@ def create_server() -> FastMCP:
     port = int(os.environ.get("MCP_SERVER_PORT", "8000"))
 
     token_store = TokenStore()
-    http_client = httpx.AsyncClient()
+    # httpx's default is 5s, too short for heavier Jobber queries.
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
     jobber_tokens = JobberTokenManager(token_store, http_client)
     oauth_provider = JobberOAuthProvider(token_store, http_client, jobber_tokens)
     jobber = JobberClient(jobber_tokens, http_client)

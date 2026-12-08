@@ -1,11 +1,14 @@
 """SQLite-backed token and client storage for the Jobber MCP server."""
 
 import json
+import logging
 import os
 import secrets
 import time
 
 import aiosqlite
+
+logger = logging.getLogger(__name__)
 
 DB_PATH = "jobber_mcp.db"
 
@@ -15,7 +18,23 @@ class TokenStore:
         self.db_path = db_path
         self._db: aiosqlite.Connection | None = None
 
+    def _restrict_db_file(self) -> None:
+        """Make the database owner-only: it holds live Jobber and MCP tokens.
+
+        SQLite gives its journal/WAL files the same mode as the database file.
+        """
+        if self.db_path == ":memory:":
+            return
+        try:
+            if not os.path.exists(self.db_path):
+                # Create it private from the start rather than chmod-ing after the fact.
+                os.close(os.open(self.db_path, os.O_CREAT | os.O_WRONLY, 0o600))
+            os.chmod(self.db_path, 0o600)
+        except OSError as exc:
+            logger.warning("Could not restrict permissions on %s: %s", self.db_path, exc)
+
     async def initialize(self) -> None:
+        self._restrict_db_file()
         self._db = await aiosqlite.connect(self.db_path)
         self._db.row_factory = aiosqlite.Row
         await self._db.executescript("""
@@ -128,6 +147,7 @@ class TokenStore:
         """Drop rows that can never be used again (run at startup)."""
         now = time.time()
         await self.db.execute("DELETE FROM access_tokens WHERE expires_at IS NOT NULL AND expires_at < ?", (now,))
+        await self.db.execute("DELETE FROM refresh_tokens WHERE expires_at IS NOT NULL AND expires_at < ?", (now,))
         await self.db.execute("DELETE FROM authorization_codes WHERE expires_at < ?", (now,))
         await self.db.execute("DELETE FROM pending_auth WHERE created_at < ?", (now - 3600,))
         await self.db.execute(

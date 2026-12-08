@@ -46,6 +46,7 @@ MCP_SERVER_PORT=8000
 | `MCP_SERVER_URL` | Public URL of this server (used for OAuth callbacks and metadata) | `http://localhost:8000` |
 | `MCP_SERVER_PORT` | Port to listen on | `8000` |
 | `JOBBER_ALLOWED_ACCOUNT_ID` | Only let people signed in to this Jobber account connect (see below) | *unset (any account)* |
+| `MCP_REFRESH_TOKEN_DAYS` | Maximum age of a connection before the person must sign in to Jobber again, counted from the original sign-in (`0` = never) | `30` |
 | `AUDIT_RETENTION_DAYS` | Days to keep audit-trail rows (`0` keeps them forever) | `365` |
 | `JOBBER_SHARED_AUTH` | Share one Jobber login across all users (`true`/`false`) | `false` |
 
@@ -58,6 +59,17 @@ With `JOBBER_SHARED_AUTH` unset or `false`, connecting the connector sends each 
 - **Restrict to your company's Jobber account.** Set `JOBBER_ALLOWED_ACCOUNT_ID` to your Jobber account ID; anyone who signs in to a different Jobber account is rejected at the callback. Without it, anyone who can reach the server and has *any* Jobber login can connect (they would only ever see their own account's data). The sign-in is logged as `Jobber sign-in: user '…' (…) in account '…' (<account id>)`, so the first connection tells you the ID to use.
 - **Offboarding.** Deactivating the person in Jobber ends their access: the next Jobber token refresh is rejected, which clears their connection. Disconnecting the connector in Claude also revokes it immediately.
 - **If a person's Jobber session dies** (revoked, password reset, etc.), only their connection is revoked; Claude then runs the Jobber login again on its own. A temporary Jobber outage never disconnects anyone.
+
+#### Connection lifetime
+
+A connection lasts `MCP_REFRESH_TOKEN_DAYS` (default 30) from the Jobber sign-in. Refreshing the short-lived MCP tokens does not extend it, so everyone signs in to Jobber again about once a month (Claude does this by itself; the person just clicks through). When it expires, the connection and its Jobber tokens are deleted. Lowering the setting takes effect for existing connections at their next refresh.
+
+#### Reliability
+
+- Jobber's cost-based throttling is retried (up to 3 times, waiting for the bucket to refill, never more than 10s per wait); HTTP 429 honours `Retry-After`.
+- Requests to Jobber time out after 30s. A timeout is reported as "may or may not have completed, check Jobber before retrying" because a create may have gone through.
+- A non-JSON reply from Jobber (e.g. a 502 page) comes back as a tool error rather than crashing the call.
+- `jobber_mcp.db` is created owner-only (`0600`) and tightened if it already exists.
 
 #### Audit trail
 
