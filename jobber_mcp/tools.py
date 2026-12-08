@@ -3,6 +3,7 @@
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
+from jobber_mcp.audit import Auditor
 from jobber_mcp.jobber_client import JobberClient
 
 
@@ -17,9 +18,19 @@ def _get_mcp_token() -> str:
 def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
     """Register all Jobber MCP tools on the server."""
 
+    audit = Auditor(jobber.tokens.token_store)
+
+    def tool(*, write: bool = False):
+        """Register a tool whose every call is recorded in the audit trail."""
+
+        def decorator(fn):
+            return mcp.tool()(audit.wrap(fn, write=write))
+
+        return decorator
+
     # --- Generic GraphQL ---
 
-    @mcp.tool()
+    @tool()
     async def execute_graphql(query: str, variables: dict | None = None) -> dict:
         """Execute a raw GraphQL query against the Jobber API.
 
@@ -30,7 +41,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     # --- Account ---
 
-    @mcp.tool()
+    @tool()
     async def get_account() -> dict:
         """Get the current Jobber account information."""
         query = """
@@ -57,7 +68,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     # --- Clients ---
 
-    @mcp.tool()
+    @tool()
     async def list_clients(
         first: int = 20,
         after: str | None = None,
@@ -110,7 +121,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             variables["searchTerm"] = search_term
         return await jobber.execute_query(query, variables, _get_mcp_token())
 
-    @mcp.tool()
+    @tool()
     async def get_client(client_id: str) -> dict:
         """Get a specific client by ID.
 
@@ -159,7 +170,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         """
         return await jobber.execute_query(query, {"id": client_id}, _get_mcp_token())
 
-    @mcp.tool()
+    @tool(write=True)
     async def create_client(
         first_name: str,
         last_name: str,
@@ -209,7 +220,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     # --- Jobs ---
 
-    @mcp.tool()
+    @tool()
     async def list_jobs(
         first: int = 20,
         after: str | None = None,
@@ -262,7 +273,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             variables["searchTerm"] = search_term
         return await jobber.execute_query(query, variables, _get_mcp_token())
 
-    @mcp.tool()
+    @tool()
     async def get_job(job_id: str) -> dict:
         """Get a specific job by ID.
 
@@ -311,7 +322,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         """
         return await jobber.execute_query(query, {"id": job_id}, _get_mcp_token())
 
-    @mcp.tool()
+    @tool(write=True)
     async def create_job(
         property_id: str,
         title: str,
@@ -376,7 +387,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     # --- Invoices ---
 
-    @mcp.tool()
+    @tool()
     async def list_invoices(
         first: int = 20,
         after: str | None = None,
@@ -421,7 +432,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             variables["after"] = after
         return await jobber.execute_query(query, variables, _get_mcp_token())
 
-    @mcp.tool()
+    @tool()
     async def get_invoice(invoice_id: str) -> dict:
         """Get a specific invoice by ID.
 
@@ -467,7 +478,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         """
         return await jobber.execute_query(query, {"id": invoice_id}, _get_mcp_token())
 
-    @mcp.tool()
+    @tool(write=True)
     async def create_invoice(
         client_id: str,
         subject: str | None = None,
@@ -525,7 +536,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     # --- Quotes ---
 
-    @mcp.tool()
+    @tool()
     async def list_quotes(
         first: int = 20,
         after: str | None = None,
@@ -567,7 +578,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             variables["after"] = after
         return await jobber.execute_query(query, variables, _get_mcp_token())
 
-    @mcp.tool()
+    @tool()
     async def get_quote(quote_id: str) -> dict:
         """Get a specific quote by ID.
 
@@ -610,7 +621,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         """
         return await jobber.execute_query(query, {"id": quote_id}, _get_mcp_token())
 
-    @mcp.tool()
+    @tool(write=True)
     async def create_quote(
         client_id: str,
         property_id: str,
@@ -664,7 +675,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
 
     # --- Requests ---
 
-    @mcp.tool()
+    @tool()
     async def list_requests(
         first: int = 20,
         after: str | None = None,
@@ -710,7 +721,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
             variables["after"] = after
         return await jobber.execute_query(query, variables, _get_mcp_token())
 
-    @mcp.tool()
+    @tool()
     async def get_request(request_id: str) -> dict:
         """Get a specific service request by ID.
 

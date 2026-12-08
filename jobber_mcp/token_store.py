@@ -1,6 +1,7 @@
 """SQLite-backed token and client storage for the Jobber MCP server."""
 
 import json
+import os
 import secrets
 import time
 
@@ -63,6 +64,34 @@ class TokenStore:
                 created_at REAL NOT NULL DEFAULT 0
             );
 
+            -- Who signed in to Jobber for a grant (for the audit trail). Keyed like
+            -- jobber_grant_tokens: "authcode:<code>" until the code is exchanged.
+            CREATE TABLE IF NOT EXISTS grant_identities (
+                grant_id TEXT PRIMARY KEY,
+                jobber_user_id TEXT,
+                jobber_user_name TEXT,
+                jobber_account_id TEXT,
+                created_at REAL NOT NULL
+            );
+
+            -- One row per tool call. Rows carry their own copy of the user's identity so
+            -- they stay meaningful after the connection is revoked.
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                connection TEXT,
+                jobber_user_id TEXT,
+                jobber_user_name TEXT,
+                jobber_account_id TEXT,
+                tool TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                error TEXT,
+                duration_ms INTEGER,
+                args_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts);
+
             CREATE TABLE IF NOT EXISTS shared_jobber_tokens (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 jobber_access_token TEXT NOT NULL,
@@ -111,7 +140,29 @@ class TokenStore:
                WHERE grant_id NOT LIKE 'authcode:%'
                  AND grant_id NOT IN (SELECT grant_id FROM refresh_tokens WHERE grant_id IS NOT NULL)"""
         )
+        await self.db.execute(
+            "DELETE FROM grant_identities WHERE grant_id LIKE 'authcode:%' AND created_at < ?",
+            (now - 3600,),
+        )
+        await self.db.execute(
+            """DELETE FROM grant_identities
+               WHERE grant_id NOT LIKE 'authcode:%'
+                 AND grant_id NOT IN (SELECT grant_id FROM refresh_tokens WHERE grant_id IS NOT NULL)"""
+        )
+        retention_days = self._audit_retention_days()
+        if retention_days > 0:
+            await self.db.execute(
+                "DELETE FROM audit_log WHERE ts < ?", (now - retention_days * 86400,)
+            )
         await self.db.commit()
+
+    @staticmethod
+    def _audit_retention_days() -> int:
+        """Days to keep audit_log rows (AUDIT_RETENTION_DAYS, default 365; 0 keeps forever)."""
+        try:
+            return int(os.environ.get("AUDIT_RETENTION_DAYS", "365"))
+        except ValueError:
+            return 365
 
     async def close(self) -> None:
         if self._db:
@@ -333,6 +384,7 @@ class TokenStore:
         """Revoke every MCP access and refresh token issued under this grant."""
         await self.db.execute("DELETE FROM access_tokens WHERE grant_id = ?", (grant_id,))
         await self.db.execute("DELETE FROM refresh_tokens WHERE grant_id = ?", (grant_id,))
+        await self.db.execute("DELETE FROM grant_identities WHERE grant_id = ?", (grant_id,))
         await self.db.commit()
 
     async def delete_access_tokens_for_grant(self, grant_id: str) -> None:
@@ -373,6 +425,71 @@ class TokenStore:
 
     async def delete_grant_jobber_tokens(self, grant_id: str) -> None:
         await self.db.execute("DELETE FROM jobber_grant_tokens WHERE grant_id = ?", (grant_id,))
+        await self.db.commit()
+
+    # --- Audit trail ---
+
+    async def save_grant_identity(
+        self, grant_id: str, user_id: str | None, user_name: str | None, account_id: str | None
+    ) -> None:
+        await self.db.execute(
+            """INSERT OR REPLACE INTO grant_identities
+               (grant_id, jobber_user_id, jobber_user_name, jobber_account_id, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (grant_id, user_id, user_name, account_id, time.time()),
+        )
+        await self.db.commit()
+
+    async def pop_grant_identity(self, grant_id: str) -> dict | None:
+        rows = await self.db.execute_fetchall(
+            """SELECT jobber_user_id, jobber_user_name, jobber_account_id
+               FROM grant_identities WHERE grant_id = ?""",
+            (grant_id,),
+        )
+        if not rows:
+            return None
+        await self.db.execute("DELETE FROM grant_identities WHERE grant_id = ?", (grant_id,))
+        await self.db.commit()
+        return {"user_id": rows[0][0], "user_name": rows[0][1], "account_id": rows[0][2]}
+
+    async def get_caller_identity(self, mcp_access_token: str) -> dict:
+        """Who is behind this MCP access token? Fields are None when unknown."""
+        rows = await self.db.execute_fetchall(
+            """SELECT a.grant_id, g.jobber_user_id, g.jobber_user_name, g.jobber_account_id
+               FROM access_tokens a
+               LEFT JOIN grant_identities g ON g.grant_id = a.grant_id
+               WHERE a.token = ?""",
+            (mcp_access_token,),
+        )
+        if not rows:
+            return {"grant_id": None, "user_id": None, "user_name": None, "account_id": None}
+        r = rows[0]
+        return {"grant_id": r[0], "user_id": r[1], "user_name": r[2], "account_id": r[3]}
+
+    async def record_audit(
+        self,
+        *,
+        connection: str | None,
+        user_id: str | None,
+        user_name: str | None,
+        account_id: str | None,
+        tool: str,
+        kind: str,
+        outcome: str,
+        error: str | None,
+        duration_ms: int,
+        args_json: str,
+    ) -> None:
+        await self.db.execute(
+            """INSERT INTO audit_log
+               (ts, connection, jobber_user_id, jobber_user_name, jobber_account_id,
+                tool, kind, outcome, error, duration_ms, args_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                time.time(), connection, user_id, user_name, account_id,
+                tool, kind, outcome, error, duration_ms, args_json,
+            ),
+        )
         await self.db.commit()
 
     # --- Shared Jobber Tokens (single-tenant mode) ---

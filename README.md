@@ -46,6 +46,7 @@ MCP_SERVER_PORT=8000
 | `MCP_SERVER_URL` | Public URL of this server (used for OAuth callbacks and metadata) | `http://localhost:8000` |
 | `MCP_SERVER_PORT` | Port to listen on | `8000` |
 | `JOBBER_ALLOWED_ACCOUNT_ID` | Only let people signed in to this Jobber account connect (see below) | *unset (any account)* |
+| `AUDIT_RETENTION_DAYS` | Days to keep audit-trail rows (`0` keeps them forever) | `365` |
 | `JOBBER_SHARED_AUTH` | Share one Jobber login across all users (`true`/`false`) | `false` |
 
 Set your Jobber app's redirect URI to `{MCP_SERVER_URL}/jobber/callback`.
@@ -57,6 +58,31 @@ With `JOBBER_SHARED_AUTH` unset or `false`, connecting the connector sends each 
 - **Restrict to your company's Jobber account.** Set `JOBBER_ALLOWED_ACCOUNT_ID` to your Jobber account ID; anyone who signs in to a different Jobber account is rejected at the callback. Without it, anyone who can reach the server and has *any* Jobber login can connect (they would only ever see their own account's data). The sign-in is logged as `Jobber sign-in: user '…' (…) in account '…' (<account id>)`, so the first connection tells you the ID to use.
 - **Offboarding.** Deactivating the person in Jobber ends their access: the next Jobber token refresh is rejected, which clears their connection. Disconnecting the connector in Claude also revokes it immediately.
 - **If a person's Jobber session dies** (revoked, password reset, etc.), only their connection is revoked; Claude then runs the Jobber login again on its own. A temporary Jobber outage never disconnects anyone.
+
+#### Audit trail
+
+Every tool call is recorded with the Jobber user behind it: who, which tool, read or write, the arguments, the outcome and how long it took. Entries go to the `audit_log` table in `jobber_mcp.db` and to the journal (logger `jobber_mcp.audit`).
+
+```bash
+# journal
+journalctl -u jobber-mcp | grep 'jobber_mcp.audit\|tool='
+
+# everything that changed data, newest first
+sqlite3 -header -column jobber_mcp.db "
+  SELECT datetime(ts,'unixepoch','localtime') AS at, jobber_user_name AS user, tool, outcome, error, args_json
+  FROM audit_log WHERE kind = 'write' ORDER BY ts DESC LIMIT 50"
+
+# one person's activity
+sqlite3 -header -column jobber_mcp.db "
+  SELECT datetime(ts,'unixepoch','localtime') AS at, tool, kind, outcome FROM audit_log
+  WHERE jobber_user_name = 'Jane Doe' ORDER BY ts DESC LIMIT 50"
+```
+
+- `kind` is `write` for the `create_*` tools and for any `execute_graphql` document that is not a plain query (including anything that cannot be parsed); everything else is `read`.
+- `outcome` is `ok`, `error` (GraphQL/transport errors, including "reconnect the connector") or `user_errors` (Jobber refused a mutation with validation messages).
+- Rows keep their own copy of the user's name, so history survives a person being disconnected or removed. Arguments are truncated to 1000 characters. They can contain client names, emails and phone numbers, so keep `jobber_mcp.db` private (`chmod 600`).
+- Calls on a connection that never signed in to Jobber (shared mode, after the first person) are recorded without a user; the `connection` column (first 8 characters of the grant id) still separates connections.
+- Auditing never blocks or fails a tool call. If an entry cannot be written, an error is logged and the call proceeds.
 
 #### Shared authentication
 

@@ -215,6 +215,14 @@ class JobberOAuthProvider:
         if self.shared_auth:
             logger.info("Shared Jobber tokens saved")
 
+        # Remember who signed in so tool calls on this connection can be audited.
+        await self.token_store.save_grant_identity(
+            _authcode_key(mcp_code),
+            identity["user_id"],
+            identity["user_name"],
+            identity["account_id"],
+        )
+
         await self.token_store.delete_pending_auth(state_key)
 
         # Redirect back to the MCP client's redirect_uri with the MCP auth code
@@ -288,6 +296,14 @@ class JobberOAuthProvider:
             )
             await self.token_store.delete_grant_jobber_tokens(
                 _authcode_key(authorization_code.code)
+            )
+
+        # Move the sign-in identity (if any) onto the permanent grant. A shared-mode
+        # connection that skipped the Jobber login has none and is audited as such.
+        identity = await self.token_store.pop_grant_identity(_authcode_key(authorization_code.code))
+        if identity is not None:
+            await self.token_store.save_grant_identity(
+                grant_id, identity["user_id"], identity["user_name"], identity["account_id"]
             )
 
         # Clean up used authorization code
