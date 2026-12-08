@@ -1,0 +1,66 @@
+# Jobber MCP server.
+#
+# Install:  sudo cp jobber-mcp.service /etc/systemd/system/ && sudo systemctl daemon-reload \
+#           && sudo systemctl restart jobber-mcp
+# Check:    systemctl status jobber-mcp && systemd-analyze security jobber-mcp
+#
+# This process holds every employee's Jobber tokens, so it runs sandboxed: read-only
+# system and home, write access only to its own checkout (SQLite database + __pycache__),
+# no capabilities, and only the network and syscalls Python/uvicorn need. If a change adds
+# a new file the app must write, add its directory to ReadWritePaths.
+
+[Unit]
+Description=Jobber MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+WorkingDirectory=/home/admin/jobber-mcp
+# Read by systemd itself (as root) before the service starts, so .env can be mode 0600.
+EnvironmentFile=/home/admin/jobber-mcp/.env
+ExecStart=/home/admin/jobber-mcp/.venv/bin/python jobber_mcp/server.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# --- Filesystem: read-only everywhere except the app's own directory ---
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/admin/jobber-mcp
+PrivateTmp=true
+PrivateDevices=true
+# Anything the app creates (database, caches) is owner-only.
+UMask=0077
+# Hide other processes and non-process entries in /proc.
+ProtectProc=invisible
+ProcSubset=pid
+
+# --- Kernel and host ---
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+
+# --- Privileges ---
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RemoveIPC=true
+
+# --- Network and syscalls ---
+# AF_UNIX is needed by asyncio internally; AF_INET/AF_INET6 for listening and for Jobber.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
