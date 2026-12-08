@@ -39,21 +39,28 @@ class TokenStore:
                 client_id TEXT NOT NULL,
                 scopes_json TEXT NOT NULL,
                 expires_at INTEGER,
-                resource TEXT
+                resource TEXT,
+                grant_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS refresh_tokens (
                 token TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL,
                 scopes_json TEXT NOT NULL,
-                expires_at INTEGER
+                expires_at INTEGER,
+                grant_id TEXT
             );
 
-            CREATE TABLE IF NOT EXISTS jobber_tokens (
-                mcp_access_token TEXT PRIMARY KEY,
+            -- One row per MCP connection ("grant"). The grant_id is minted when the
+            -- connection is first authorized and survives every MCP token rotation,
+            -- so the Jobber tokens never have to be re-keyed or guessed at. While a
+            -- Jobber login is in flight the row is keyed "authcode:<mcp auth code>".
+            CREATE TABLE IF NOT EXISTS jobber_grant_tokens (
+                grant_id TEXT PRIMARY KEY,
                 jobber_access_token TEXT NOT NULL,
                 jobber_refresh_token TEXT,
-                expires_at INTEGER
+                expires_at INTEGER,
+                created_at REAL NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS shared_jobber_tokens (
@@ -75,6 +82,36 @@ class TokenStore:
                 created_at REAL NOT NULL
             );
         """)
+        await self._migrate()
+        await self.purge_stale()
+
+    async def _migrate(self) -> None:
+        """Bring a database created by an older version up to the current schema."""
+        for table in ("access_tokens", "refresh_tokens"):
+            cols = {r[1] for r in await self.db.execute_fetchall(f"PRAGMA table_info({table})")}
+            if "grant_id" not in cols:
+                await self.db.execute(f"ALTER TABLE {table} ADD COLUMN grant_id TEXT")
+        # Superseded by jobber_grant_tokens; don't leave stale Jobber secrets behind.
+        await self.db.execute("DROP TABLE IF EXISTS jobber_tokens")
+        await self.db.commit()
+
+    async def purge_stale(self) -> None:
+        """Drop rows that can never be used again (run at startup)."""
+        now = time.time()
+        await self.db.execute("DELETE FROM access_tokens WHERE expires_at IS NOT NULL AND expires_at < ?", (now,))
+        await self.db.execute("DELETE FROM authorization_codes WHERE expires_at < ?", (now,))
+        await self.db.execute("DELETE FROM pending_auth WHERE created_at < ?", (now - 3600,))
+        await self.db.execute(
+            "DELETE FROM jobber_grant_tokens WHERE grant_id LIKE 'authcode:%' AND created_at < ?",
+            (now - 3600,),
+        )
+        # A grant with no MCP refresh token can no longer be reached by anyone.
+        await self.db.execute(
+            """DELETE FROM jobber_grant_tokens
+               WHERE grant_id NOT LIKE 'authcode:%'
+                 AND grant_id NOT IN (SELECT grant_id FROM refresh_tokens WHERE grant_id IS NOT NULL)"""
+        )
+        await self.db.commit()
 
     async def close(self) -> None:
         if self._db:
@@ -223,11 +260,12 @@ class TokenStore:
         scopes: list[str],
         expires_at: int | None,
         resource: str | None,
+        grant_id: str | None = None,
     ) -> None:
         await self.db.execute(
-            """INSERT INTO access_tokens (token, client_id, scopes_json, expires_at, resource)
-               VALUES (?, ?, ?, ?, ?)""",
-            (token, client_id, json.dumps(scopes), expires_at, resource),
+            """INSERT INTO access_tokens (token, client_id, scopes_json, expires_at, resource, grant_id)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (token, client_id, json.dumps(scopes), expires_at, resource, grant_id),
         )
         await self.db.commit()
 
@@ -245,6 +283,7 @@ class TokenStore:
             "scopes": json.loads(row[2]),
             "expires_at": row[3],
             "resource": row[4],
+            "grant_id": row[5],
         }
 
     async def delete_access_token(self, token: str) -> None:
@@ -259,11 +298,12 @@ class TokenStore:
         client_id: str,
         scopes: list[str],
         expires_at: int | None = None,
+        grant_id: str | None = None,
     ) -> None:
         await self.db.execute(
-            """INSERT INTO refresh_tokens (token, client_id, scopes_json, expires_at)
-               VALUES (?, ?, ?, ?)""",
-            (token, client_id, json.dumps(scopes), expires_at),
+            """INSERT INTO refresh_tokens (token, client_id, scopes_json, expires_at, grant_id)
+               VALUES (?, ?, ?, ?, ?)""",
+            (token, client_id, json.dumps(scopes), expires_at, grant_id),
         )
         await self.db.commit()
 
@@ -280,49 +320,59 @@ class TokenStore:
             "client_id": row[1],
             "scopes": json.loads(row[2]),
             "expires_at": row[3],
+            "grant_id": row[4],
         }
 
     async def delete_refresh_token(self, token: str) -> None:
         await self.db.execute("DELETE FROM refresh_tokens WHERE token = ?", (token,))
         await self.db.commit()
 
-    # --- Jobber Tokens (upstream tokens keyed by MCP access token) ---
+    # --- MCP grants (one per authorized connection) ---
 
-    async def save_jobber_tokens(
+    async def delete_mcp_tokens_for_grant(self, grant_id: str) -> None:
+        """Revoke every MCP access and refresh token issued under this grant."""
+        await self.db.execute("DELETE FROM access_tokens WHERE grant_id = ?", (grant_id,))
+        await self.db.execute("DELETE FROM refresh_tokens WHERE grant_id = ?", (grant_id,))
+        await self.db.commit()
+
+    async def delete_access_tokens_for_grant(self, grant_id: str) -> None:
+        await self.db.execute("DELETE FROM access_tokens WHERE grant_id = ?", (grant_id,))
+        await self.db.commit()
+
+    # --- Jobber Tokens (upstream tokens, one row per grant) ---
+
+    async def save_grant_jobber_tokens(
         self,
-        mcp_access_token: str,
+        grant_id: str,
         jobber_access_token: str,
         jobber_refresh_token: str | None,
         expires_at: int | None,
     ) -> None:
         await self.db.execute(
-            """INSERT OR REPLACE INTO jobber_tokens
-               (mcp_access_token, jobber_access_token, jobber_refresh_token, expires_at)
-               VALUES (?, ?, ?, ?)""",
-            (mcp_access_token, jobber_access_token, jobber_refresh_token, expires_at),
+            """INSERT OR REPLACE INTO jobber_grant_tokens
+               (grant_id, jobber_access_token, jobber_refresh_token, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (grant_id, jobber_access_token, jobber_refresh_token, expires_at, time.time()),
         )
         await self.db.commit()
 
-    async def get_jobber_tokens(self, mcp_access_token: str) -> dict | None:
+    async def get_grant_jobber_tokens(self, grant_id: str) -> dict | None:
         rows = await self.db.execute_fetchall(
-            "SELECT * FROM jobber_tokens WHERE mcp_access_token = ?",
-            (mcp_access_token,),
+            "SELECT * FROM jobber_grant_tokens WHERE grant_id = ?",
+            (grant_id,),
         )
         if not rows:
             return None
         row = rows[0]
         return {
-            "mcp_access_token": row[0],
+            "grant_id": row[0],
             "jobber_access_token": row[1],
             "jobber_refresh_token": row[2],
             "expires_at": row[3],
         }
 
-    async def delete_jobber_tokens(self, mcp_access_token: str) -> None:
-        await self.db.execute(
-            "DELETE FROM jobber_tokens WHERE mcp_access_token = ?",
-            (mcp_access_token,),
-        )
+    async def delete_grant_jobber_tokens(self, grant_id: str) -> None:
+        await self.db.execute("DELETE FROM jobber_grant_tokens WHERE grant_id = ?", (grant_id,))
         await self.db.commit()
 
     # --- Shared Jobber Tokens (single-tenant mode) ---

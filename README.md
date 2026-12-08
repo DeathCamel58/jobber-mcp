@@ -10,6 +10,8 @@ MCP Client  <-->  MCP Server (OAuth AS + RS)  <-->  Jobber GraphQL API
 
 The server acts as both an OAuth Authorization Server (for MCP clients) and a Resource Server. It proxies OAuth authentication to Jobber and stores tokens in SQLite.
 
+By default each person who connects signs in to Jobber as themselves, and every tool call they make runs as that Jobber user, so they can only do what their Jobber user is permitted to do (see [Per-user authentication](#per-user-authentication-default)).
+
 ## Setup
 
 ### Prerequisites
@@ -43,15 +45,28 @@ MCP_SERVER_PORT=8000
 | `JOBBER_CLIENT_SECRET` | Jobber OAuth app client secret | *required* |
 | `MCP_SERVER_URL` | Public URL of this server (used for OAuth callbacks and metadata) | `http://localhost:8000` |
 | `MCP_SERVER_PORT` | Port to listen on | `8000` |
+| `JOBBER_ALLOWED_ACCOUNT_ID` | Only let people signed in to this Jobber account connect (see below) | *unset (any account)* |
 | `JOBBER_SHARED_AUTH` | Share one Jobber login across all users (`true`/`false`) | `false` |
 
 Set your Jobber app's redirect URI to `{MCP_SERVER_URL}/jobber/callback`.
 
+#### Per-user authentication (default)
+
+With `JOBBER_SHARED_AUTH` unset or `false`, connecting the connector sends each person through Jobber's login page. The resulting Jobber tokens belong to that person's connection and are used only for their tool calls, so Jobber applies *their* user's permissions (a restricted Jobber user stays restricted through the connector). Each connection has its own `grant_id` that stays the same as the short-lived MCP tokens rotate, and the Jobber tokens for that connection are refreshed independently of everyone else's.
+
+- **Restrict to your company's Jobber account.** Set `JOBBER_ALLOWED_ACCOUNT_ID` to your Jobber account ID; anyone who signs in to a different Jobber account is rejected at the callback. Without it, anyone who can reach the server and has *any* Jobber login can connect (they would only ever see their own account's data). The sign-in is logged as `Jobber sign-in: user '…' (…) in account '…' (<account id>)`, so the first connection tells you the ID to use.
+- **Offboarding.** Deactivating the person in Jobber ends their access: the next Jobber token refresh is rejected, which clears their connection. Disconnecting the connector in Claude also revokes it immediately.
+- **If a person's Jobber session dies** (revoked, password reset, etc.), only their connection is revoked; Claude then runs the Jobber login again on its own. A temporary Jobber outage never disconnects anyone.
+
 #### Shared authentication
 
-With `JOBBER_SHARED_AUTH=true`, the first person to connect signs in to Jobber and every later connection reuses that one Jobber session without a Jobber login prompt. Jobber rotates refresh tokens on every refresh, so the server keeps exactly one copy of the shared tokens (the `shared_jobber_tokens` row in `jobber_mcp.db`) and serialises all refreshes through it.
+With `JOBBER_SHARED_AUTH=true` (single-tenant; everyone acts as one Jobber user, with that user's permissions), the first person to connect signs in to Jobber and every later connection reuses that one Jobber session without a Jobber login prompt. Jobber rotates refresh tokens on every refresh, so the server keeps exactly one copy of the shared tokens (the `shared_jobber_tokens` row in `jobber_mcp.db`) and serialises all refreshes through it.
 
 If Jobber rejects a refresh (the app was disconnected in Jobber, the client secret changed, or the stored refresh token was spent elsewhere), the server clears that row and tool calls return a "please reconnect" error. The next person to connect the connector is sent through Jobber's login page again, which restores the shared session for everyone.
+
+#### Moving from shared to per-user
+
+Remove `JOBBER_SHARED_AUTH` (or set it to `false`), optionally add `JOBBER_ALLOWED_ACCOUNT_ID`, and restart. The database upgrades itself on startup. Existing connections made before the change cannot be tied to a Jobber user, so each person is asked to sign in to Jobber again the next time their client refreshes (reconnecting the connector may take two attempts: the first clears the stale connection).
 
 ### Running
 

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 import uvicorn
+from mcp.server.auth.provider import AuthorizeError
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -16,7 +17,7 @@ from starlette.responses import RedirectResponse, Response
 
 from jobber_mcp.jobber_auth import JobberTokenManager
 from jobber_mcp.jobber_client import JobberClient
-from jobber_mcp.oauth_provider import JobberOAuthProvider
+from jobber_mcp.oauth_provider import ConnectionNotAllowedError, JobberOAuthProvider
 from jobber_mcp.token_store import TokenStore
 from jobber_mcp.tools import register_tools
 
@@ -86,7 +87,13 @@ def create_server() -> FastMCP:
                 status_code=400,
             )
 
-        redirect_url = await oauth_provider.handle_jobber_callback(code, state)
+        try:
+            redirect_url = await oauth_provider.handle_jobber_callback(code, state)
+        except ConnectionNotAllowedError as exc:
+            return Response(content=str(exc), status_code=403)
+        except AuthorizeError as exc:
+            logger.error("Jobber callback failed: %s", exc.error_description or exc.error)
+            return Response(content=f"Authorization failed: {exc.error}", status_code=400)
         return RedirectResponse(url=redirect_url)
 
     register_tools(mcp, jobber)
