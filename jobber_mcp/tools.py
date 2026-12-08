@@ -5,6 +5,7 @@ from mcp.server.fastmcp import FastMCP
 
 from jobber_mcp.audit import Auditor
 from jobber_mcp.jobber_client import JobberClient
+from jobber_mcp.tools_extra import register_extra_tools
 
 
 def _get_mcp_token() -> str:
@@ -760,3 +761,7 @@ def register_tools(mcp: FastMCP, jobber: JobberClient) -> None:
         }
         """
         return await jobber.execute_query(query, {"id": request_id}, _get_mcp_token())
+
+    # --- Properties, visits, products, updates, identity and permissions ---
+
+    register_extra_tools(tool, jobber, _get_mcp_token)

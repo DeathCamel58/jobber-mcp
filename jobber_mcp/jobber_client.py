@@ -7,6 +7,7 @@ import os
 import httpx
 
 from jobber_mcp.jobber_auth import JobberTokenManager, JobberUnavailableError
+from jobber_mcp.permissions import with_permission_hint
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +153,7 @@ class JobberClient:
                 body = parse_response(resp)
                 wait = throttle_wait(resp.status_code, body, resp.headers.get("retry-after"))
                 if wait is None or attempt == MAX_THROTTLE_RETRIES:
-                    return body
+                    return with_permission_hint(body)
                 logger.info("Jobber throttled the request; retrying in %.1fs", wait)
                 await asyncio.sleep(wait)
         except httpx.TimeoutException as exc:

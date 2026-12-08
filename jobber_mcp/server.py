@@ -56,7 +56,11 @@ def create_server() -> FastMCP:
         name="Jobber MCP",
         instructions=(
             "This server provides access to Jobber's field service management platform. "
-            "You can manage clients, jobs, invoices, quotes, and service requests."
+            "You can manage clients, properties, jobs, visits, invoices, quotes, service requests "
+            "and the products and services catalogue. Everything runs as the signed-in person's "
+            "own Jobber user, so it is limited to what that user is permitted to do. If something "
+            "is refused or the user asks why they cannot do something, use check_my_permissions; "
+            "whoami shows which Jobber user and role you are acting as."
         ),
         auth_server_provider=oauth_provider,
         auth=auth_settings,

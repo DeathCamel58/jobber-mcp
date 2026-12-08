@@ -116,13 +116,29 @@ python jobber_mcp/server.py
 
 | Tool | Description |
 |---|---|
+| `whoami` | Which Jobber user and account this connection acts as, their role/permission preset, and the areas where their permissions are limited |
+| `check_my_permissions` | What the signed-in user can and cannot do in an area (e.g. "invoices"), and which owner/admins can change it. Use for "why can't I do X?" |
 | `get_account` | Get current Jobber account info |
-| `list_clients` / `get_client` / `create_client` | Manage clients |
+| `list_clients` / `get_client` / `create_client` / `update_client` | Manage clients (update: names, company, add email/phone, tags, billing address) |
+| `list_properties` / `get_property` / `create_property` / `update_property` | Service addresses (updates keep any address fields you don't change) |
 | `list_jobs` / `get_job` / `create_job` | Manage jobs |
+| `list_visits` / `get_visit` | The schedule: filter by status, date range, assignee or job |
 | `list_invoices` / `get_invoice` / `create_invoice` | Manage invoices |
-| `list_quotes` / `get_quote` / `create_quote` | Manage quotes |
-| `list_requests` / `get_request` | View service requests |
-| `execute_graphql` | Run raw GraphQL queries |
+| `list_quotes` / `get_quote` / `create_quote` / `update_quote` | Manage quotes (update: title, message) |
+| `list_requests` / `get_request` / `create_request` / `update_request` | Manage service requests |
+| `list_products_and_services` | The catalogue used on quotes and invoices |
+| `execute_graphql` | Run raw GraphQL queries and mutations |
+
+Every create/update tool is recorded as a write in the [audit trail](#audit-trail).
+
+### Permissions: "why can't I do that?"
+
+Every call runs as the signed-in person's own Jobber user, so Jobber refuses anything that user isn't permitted to do. Two tools help people understand that:
+
+- `whoami` shows the user, their role (owner, admin, permission preset such as `MANAGER` or `DISPATCHER`) and which permission areas have limits.
+- `check_my_permissions` takes an area in plain words and returns, for each matching Jobber permission, what the user `can` and `cannot` do (`read`, `list`, `create`, `write`, `delete`, `manage`, ...), plus the account owner/admins who can change it. It reports exactly what Jobber says and does not guess at what an action needs.
+
+When a Jobber response looks like a permission refusal, the result also carries a `permission_hint` pointing at these tools. The original error is left untouched. Detection is a heuristic over Jobber's error text and codes (so it can miss an unusual wording, and only ever adds the hint); `whoami` and `check_my_permissions` work regardless.
 
 ## Connecting from Claude
 
